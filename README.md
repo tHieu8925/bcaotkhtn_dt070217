@@ -158,8 +158,4 @@ Kết quả phân tích Timing:
 
 Không ghi nhận vi phạm Timing trong kết quả tổng hợp được báo cáo.
 
-## 5. Báo cáo và video demo
-
-- **Báo cáo:** Trình bày quá trình thiết kế IP, cấu trúc thanh ghi AXI4-Lite, nguyên lý hoạt động, mô phỏng và kết quả thực nghiệm.
-- **Video demo:** Trình bày hệ thống trên Arty A7-35T, thao tác cấu hình trên Vitis và kết quả phát chuỗi xung.
 
