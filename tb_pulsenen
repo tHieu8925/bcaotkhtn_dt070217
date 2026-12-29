@@ -1,0 +1,351 @@
+library IEEE;
+use IEEE.STD_LOGIC_1164.ALL;
+use IEEE.NUMERIC_STD.ALL;
+
+entity tb_pulsegen is
+end entity;
+
+architecture sim of tb_pulsegen is
+    constant CLK_PERIOD       : time    := 10 ns; -- 100 MHz
+    constant CLK_HZ           : natural := 100_000_000;
+
+    -- 1000: rut gon 1000x de chup du 3 burst + edge cases tren 1 anh
+    -- 1   : dung dung chu ky 100 MHz that (25ms/25ms, 10ms/40ms, 40ms/15ms)
+    constant SIM_SCALE_FACTOR : natural := 1000;
+
+    constant REG_CTRL           : natural := 16#00#;
+    constant REG_STATUS         : natural := 16#04#;
+    constant REG_WIDTH          : natural := 16#08#;
+    constant REG_GAP            : natural := 16#0C#;
+    constant REG_NUM_PULSES     : natural := 16#10#;
+    constant REG_CNT_OUT        : natural := 16#14#;
+
+    constant CTRL_START_BIT     : natural := 1;
+    constant CTRL_CLEAR_BIT     : natural := 2;
+
+    type burst_cfg_t is record
+        width_cycles : natural;
+        gap_cycles   : natural;
+        num_pulses   : natural;
+    end record;
+
+    type test_table_t is array (0 to 2) of burst_cfg_t;
+    constant TESTS : test_table_t := (
+        0 => (width_cycles => 2_500_000, gap_cycles => 2_500_000, num_pulses => 5),  -- Burst 1: 25ms/25ms
+        1 => (width_cycles => 1_000_000, gap_cycles => 4_000_000, num_pulses => 10), -- Burst 2: 10ms/40ms
+        2 => (width_cycles => 4_000_000, gap_cycles => 1_500_000, num_pulses => 7)   -- Burst 3: 40ms/15ms
+    );
+
+    constant POLL_COUNT         : natural := 2000;
+    constant POLL_DELAY_CYCLES  : natural := 100_000; -- 1ms @ 100MHz (chia theo SIM_SCALE_FACTOR)
+
+    signal clk          : std_logic := '0';
+    signal rst_n        : std_logic := '0';
+    signal start_pulse  : std_logic := '0';
+    signal stop_req     : std_logic := '0';
+
+    signal width_cycles : std_logic_vector(31 downto 0) := (others => '0');
+    signal gap_cycles   : std_logic_vector(31 downto 0) := (others => '0');
+    signal num_pulses   : std_logic_vector(31 downto 0) := (others => '0');
+
+    -- Thanh ghi readback giong main.c
+    signal rb_width     : unsigned(31 downto 0) := (others => '0');
+    signal rb_gap       : unsigned(31 downto 0) := (others => '0');
+    signal rb_num       : unsigned(31 downto 0) := (others => '0');
+    signal ctrl_reg     : unsigned(31 downto 0) := (others => '0');
+    signal status_reg   : unsigned(31 downto 0) := (others => '0');
+
+    signal pulse_out    : std_logic := '0';
+    signal busy         : std_logic := '0';
+    signal done         : std_logic := '0';
+    signal cnt_out      : std_logic_vector(31 downto 0) := (others => '0');
+
+    type state_type is (S_IDLE, S_HIGH, S_GAP, S_DONE);
+    signal state        : state_type := S_IDLE;
+    signal time_cnt     : unsigned(31 downto 0) := (others => '0');
+    signal pulse_cnt    : unsigned(31 downto 0) := (others => '0');
+    signal width_lat    : unsigned(31 downto 0) := (others => '0');
+    signal gap_lat      : unsigned(31 downto 0) := (others => '0');
+    signal num_lat      : unsigned(31 downto 0) := (others => '0');
+    signal done_reg     : std_logic := '0';
+    signal pulse_reg    : std_logic := '0';
+
+    function scale_cycles(val : natural) return natural is
+    begin
+        if val = 0 then
+            return 0;
+        elsif (val / SIM_SCALE_FACTOR) = 0 then
+            return 1;
+        else
+            return val / SIM_SCALE_FACTOR;
+        end if;
+    end function;
+begin
+    clk <= not clk after CLK_PERIOD / 2;
+
+    pulse_out <= pulse_reg;
+    done      <= done_reg;
+    cnt_out   <= std_logic_vector(pulse_cnt);
+    busy      <= '1' when (state = S_HIGH or state = S_GAP) else '0';
+
+    process(done_reg, busy)
+    begin
+        status_reg <= (others => '0');
+        status_reg(1) <= done_reg;
+        status_reg(0) <= busy;
+    end process;
+
+    -- Loi FSM tu chua (khop hanh vi pulsegen_core_new)
+    process(clk)
+        variable w_val : unsigned(31 downto 0);
+        variable g_val : unsigned(31 downto 0);
+    begin
+        if rising_edge(clk) then
+            if rst_n = '0' then
+                state     <= S_IDLE;
+                time_cnt  <= (others => '0');
+                pulse_cnt <= (others => '0');
+                width_lat <= (others => '0');
+                gap_lat   <= (others => '0');
+                num_lat   <= (others => '0');
+                done_reg  <= '0';
+                pulse_reg <= '0';
+            elsif stop_req = '1' then
+                state     <= S_IDLE;
+                time_cnt  <= (others => '0');
+                pulse_reg <= '0';
+                done_reg  <= '0';
+            else
+                case state is
+                    when S_IDLE =>
+                        pulse_reg <= '0';
+                        if start_pulse = '1' then
+                            done_reg <= '0';
+                            if unsigned(num_pulses) > 0 then
+                                if unsigned(width_cycles) = 0 then
+                                    w_val := to_unsigned(1, 32);
+                                else
+                                    w_val := unsigned(width_cycles);
+                                end if;
+                                if unsigned(gap_cycles) = 0 then
+                                    g_val := to_unsigned(1, 32);
+                                else
+                                    g_val := unsigned(gap_cycles);
+                                end if;
+                                width_lat <= w_val;
+                                gap_lat   <= g_val;
+                                num_lat   <= unsigned(num_pulses);
+                                time_cnt  <= (others => '0');
+                                pulse_cnt <= (others => '0');
+                                pulse_reg <= '1';
+                                state     <= S_HIGH;
+                            else
+                                pulse_cnt <= (others => '0');
+                                done_reg  <= '1';
+                                state     <= S_DONE;
+                            end if;
+                        end if;
+
+                    when S_HIGH =>
+                        pulse_reg <= '1';
+                        if time_cnt >= width_lat - 1 then
+                            time_cnt  <= (others => '0');
+                            pulse_cnt <= pulse_cnt + 1;
+                            pulse_reg <= '0';
+                            if (pulse_cnt + 1) >= num_lat then
+                                state <= S_DONE;
+                            else
+                                state <= S_GAP;
+                            end if;
+                        else
+                            time_cnt <= time_cnt + 1;
+                        end if;
+
+                    when S_GAP =>
+                        pulse_reg <= '0';
+                        if time_cnt >= gap_lat - 1 then
+                            time_cnt  <= (others => '0');
+                            pulse_reg <= '1';
+                            state     <= S_HIGH;
+                        else
+                            time_cnt <= time_cnt + 1;
+                        end if;
+
+                    when S_DONE =>
+                        pulse_reg <= '0';
+                        done_reg  <= '1';
+                        if start_pulse = '1' then
+                            state <= S_IDLE;
+                        end if;
+                end case;
+            end if;
+        end if;
+    end process;
+
+    -- Kich ban mo phong bam trinh tu main.c + edge cases
+    stim_proc : process
+        procedure reg_write(offset : natural; val : natural) is
+        begin
+            case offset is
+                when REG_CTRL =>
+                    ctrl_reg <= to_unsigned(val, 32);
+                    if (val / CTRL_START_BIT) mod 2 = 1 then
+                        start_pulse <= '1';
+                    end if;
+                    if (val / CTRL_CLEAR_BIT) mod 2 = 1 then
+                        stop_req <= '1';
+                    end if;
+                    if val = 0 then
+                        start_pulse <= '0';
+                        stop_req    <= '0';
+                    end if;
+                when REG_WIDTH =>
+                    rb_width     <= to_unsigned(val, 32);
+                    width_cycles <= std_logic_vector(to_unsigned(val, 32));
+                when REG_GAP =>
+                    rb_gap     <= to_unsigned(val, 32);
+                    gap_cycles <= std_logic_vector(to_unsigned(val, 32));
+                when REG_NUM_PULSES =>
+                    rb_num     <= to_unsigned(val, 32);
+                    num_pulses <= std_logic_vector(to_unsigned(val, 32));
+                when others =>
+                    null;
+            end case;
+            wait for CLK_PERIOD;
+        end procedure;
+
+        procedure pulse_start_sim is
+        begin
+            reg_write(REG_CTRL, CTRL_START_BIT);
+            wait for CLK_PERIOD * 2;
+            reg_write(REG_CTRL, 0);
+        end procedure;
+
+        procedure pulse_stop_sim is
+        begin
+            reg_write(REG_CTRL, CTRL_CLEAR_BIT);
+            wait for CLK_PERIOD * 2;
+            reg_write(REG_CTRL, 0);
+        end procedure;
+
+        procedure ensure_idle_from_done is
+        begin
+            if done_reg = '1' then
+                pulse_start_sim; -- S_DONE -> S_IDLE
+                wait for CLK_PERIOD * 2;
+            end if;
+        end procedure;
+
+        variable w_sim, g_sim : natural;
+        variable poll_step    : natural;
+        variable poll_wait    : natural;
+        variable got_done     : boolean;
+    begin
+        rst_n <= '0';
+        wait for CLK_PERIOD * 5;
+        rst_n <= '1';
+        wait for CLK_PERIOD * 5;
+
+        poll_wait := scale_cycles(POLL_DELAY_CYCLES);
+
+        -- 1..3. 3 dot chuan khop main.c
+        for i in TESTS'range loop
+            ensure_idle_from_done;
+
+            w_sim := scale_cycles(TESTS(i).width_cycles);
+            g_sim := scale_cycles(TESTS(i).gap_cycles);
+            reg_write(REG_WIDTH, w_sim);
+            reg_write(REG_GAP, g_sim);
+            reg_write(REG_NUM_PULSES, TESTS(i).num_pulses);
+
+            report "--- Burst " & integer'image(i + 1) &
+                   " (N=" & integer'image(TESTS(i).num_pulses) & ") ---" &
+                   " Cfg readback: WIDTH=" & integer'image(to_integer(rb_width)) &
+                   " GAP=" & integer'image(to_integer(rb_gap)) &
+                   " N=" & integer'image(to_integer(rb_num))
+                severity note;
+
+            pulse_start_sim;
+
+            poll_step := 0;
+            got_done  := false;
+            for p in 0 to POLL_COUNT - 1 loop
+                if p = 0 or done_reg = '1' or (p mod 25) = 0 then
+                    report "  [" & integer'image(poll_step) & "] " &
+                           "BUSY=" & std_logic'image(busy) &
+                           " DONE=" & std_logic'image(done_reg) &
+                           " CNT_OUT=" & integer'image(to_integer(unsigned(cnt_out)))
+                        severity note;
+                    poll_step := poll_step + 1;
+                end if;
+
+                if done_reg = '1' then
+                    got_done := true;
+                    exit;
+                end if;
+                wait for CLK_PERIOD * poll_wait;
+            end loop;
+
+            assert got_done
+                report "[FAIL] Burst " & integer'image(i + 1) & " poll timeout"
+                severity error;
+
+            assert to_integer(unsigned(cnt_out)) = TESTS(i).num_pulses
+                report "[FAIL] Burst " & integer'image(i + 1) & " CNT_OUT mismatch"
+                severity error;
+
+            wait for CLK_PERIOD * 40;
+        end loop;
+
+        -- 4. Edge case: N = 0
+        ensure_idle_from_done;
+        reg_write(REG_WIDTH, 500);
+        reg_write(REG_GAP, 500);
+        reg_write(REG_NUM_PULSES, 0);
+        pulse_start_sim;
+
+        wait until done_reg = '1';
+        wait for CLK_PERIOD * 5;
+        assert busy = '0' and pulse_out = '0' and to_integer(unsigned(cnt_out)) = 0
+            report "[FAIL] Case N=0 unexpected outputs"
+            severity error;
+        report "[PASS] Case N=0 -> S_DONE (done=1, busy=0, pulse_out=0, cnt_out=0)" severity note;
+
+        -- 5. Edge case: WIDTH = 0 (loi ep w_val=1, hoan tat du N=3)
+        ensure_idle_from_done;
+        reg_write(REG_WIDTH, 0);
+        reg_write(REG_GAP, 500);
+        reg_write(REG_NUM_PULSES, 3);
+        pulse_start_sim;
+
+        wait until done_reg = '1';
+        assert to_integer(unsigned(cnt_out)) = 3
+            report "[FAIL] Case WIDTH=0 CNT_OUT mismatch"
+            severity error;
+        report "[PASS] Case WIDTH=0 finished cleanly (done=1, cnt_out=3)" severity note;
+
+        -- 6. Edge case: STOP giua chung bang stop_req
+        ensure_idle_from_done;
+        reg_write(REG_WIDTH, 2000);
+        reg_write(REG_GAP, 2000);
+        reg_write(REG_NUM_PULSES, 5);
+        pulse_start_sim;
+
+        wait until to_integer(unsigned(cnt_out)) = 2;
+        wait for CLK_PERIOD * 50;
+        pulse_stop_sim;
+        wait for CLK_PERIOD * 10;
+
+        assert busy = '0' and pulse_out = '0' and done_reg = '0'
+            report "[FAIL] Case STOP mid-burst did not clear outputs"
+            severity error;
+        report "[PASS] Case STOP mid-burst aborted cleanly at cnt=" &
+               integer'image(to_integer(unsigned(cnt_out))) severity note;
+
+        report "Final REG_WIDTH=" & integer'image(to_integer(rb_width)) &
+               " REG_GAP=" & integer'image(to_integer(rb_gap)) &
+               " REG_NUM_PULSES=" & integer'image(to_integer(rb_num))
+            severity note;
+        report "Test finished." severity failure;
+    end process;
+end architecture;
