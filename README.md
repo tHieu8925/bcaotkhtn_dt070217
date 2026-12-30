@@ -103,7 +103,7 @@ Giao tiếp UART được cấu hình ở tốc độ `9600 baud`.
 
 ### Mô phỏng XSim (`tb_pulsegen.sv`)
 
-![Waveform](H%C3%ACnh%20%E1%BA%A3nh/Waveform.png)
+![Waveform](H%C3%ACnh%20%E1%BA%A3nh/waveform.png)
 
 Testbench mô phỏng ba kịch bản phát xung với các thông số độ rộng xung, khoảng cách và số lượng xung khác nhau.
 
